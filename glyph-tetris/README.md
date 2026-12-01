@@ -8,24 +8,6 @@ Nothing Phone の Glyph Matrix で遊ぶテトリス。画面の上半分に Gly
 - 操作: `← →`(長押しで連続移動)、`↺ ↻` 回転、`↓ SOFT` ソフトドロップ(長押し)、`⇊ DROP` ハードドロップ
 - ルール: SRS 回転(ウォールキック付き)、7-bag、ゴースト表示、ライン消去の点滅、レベル上昇
 
-## APK の作り方
-
-### A. GitHub Actions(おすすめ・PC不要)
-
-1. GitHub で新しいリポジトリを作り、このフォルダの中身をそのまま push する
-2. リポジトリの **Actions** タブ → **Build APK** が自動で走る(`workflow_dispatch` で手動実行も可)
-3. 完了後、実行結果の **Artifacts** から `glyph-tetris-debug-apk` をダウンロード → 中の `app-debug.apk` を端末に入れて、提供元不明アプリのインストールを許可して開く
-
-SDK(`glyph-matrix-sdk-2.0.aar`)は、再配布が禁止されているためこのプロジェクトには含めていません。
-ワークフローがビルド時に Nothing 公式リポジトリから取得します。
-
-### B. Android Studio
-
-1. [公式リポジトリ](https://github.com/Nothing-Developer-Programme/GlyphMatrix-Developer-Kit)から `glyph-matrix-sdk-2.0.aar` を入手し、`app/libs/` に置く
-2. Android Studio でこのフォルダを開く(JDK 17)
-3. `Build > Build Bundle(s) / APK(s) > Build APK(s)` → `app/build/outputs/apk/debug/app-debug.apk`
-
-生成される APK は debug 署名で、そのままインストールできます(個人利用向け)。
 
 ## 仕組み
 
