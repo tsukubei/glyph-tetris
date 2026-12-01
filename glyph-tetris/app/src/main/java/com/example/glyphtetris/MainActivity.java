@@ -81,7 +81,6 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
     private float nlLastStepX;
     private boolean nlSwiped = false;
     private boolean nlHardDropped = false;
-    private boolean nlCenterSoftDropping = false;
 
     private final SensorEventListener tiltListener = new SensorEventListener() {
         @Override
@@ -177,10 +176,6 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
         running = false;
         Choreographer.getInstance().removeFrameCallback(this);
         unregisterTiltSensor();
-        if (nlCenterSoftDropping) {
-            engine.setSoftDrop(false);
-            nlCenterSoftDropping = false;
-        }
         engine.setPaused(true);
         super.onPause();
     }
@@ -197,10 +192,6 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
         this.noLookMode = enabled;
         this.tiltState = 0;
         this.nlTracking = false;
-        if (this.nlCenterSoftDropping) {
-            engine.setSoftDrop(false);
-            this.nlCenterSoftDropping = false;
-        }
 
         if (controls != null) {
             controls.setVisibility(enabled ? View.INVISIBLE : View.VISIBLE);
@@ -279,14 +270,6 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
             nlLastStepX = rawX;
             nlSwiped = false;
             nlHardDropped = false;
-            nlCenterSoftDropping = false;
-
-            float screenW = getResources().getDisplayMetrics().widthPixels;
-            if (rawX >= screenW * NO_LOOK_EDGE_RATIO && rawX <= screenW * (1f - NO_LOOK_EDGE_RATIO)) {
-                // 画面中央の縦ライン範囲(広め)をタップ・長押しでソフト落下開始
-                nlCenterSoftDropping = true;
-                engine.setSoftDrop(true);
-            }
             return true;
         }
 
@@ -304,10 +287,6 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
 
             if (!nlSwiped && Math.hypot(totalDx, totalDy) >= swipeThreshold) {
                 nlSwiped = true;
-                if (nlCenterSoftDropping) {
-                    engine.setSoftDrop(false);
-                    nlCenterSoftDropping = false;
-                }
             }
 
             if (nlSwiped) {
@@ -337,10 +316,6 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
         }
 
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-            if (nlCenterSoftDropping) {
-                engine.setSoftDrop(false);
-                nlCenterSoftDropping = false;
-            }
             if (!nlSwiped && action == MotionEvent.ACTION_UP) {
                 float screenW = getResources().getDisplayMetrics().widthPixels;
                 if (nlDownX < screenW * NO_LOOK_EDGE_RATIO) {
@@ -656,7 +631,7 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         noLookOverlay = new TextView(this);
-        noLookOverlay.setText("NO-LOOK TOUCH PAD\n中央長押し: ソフト落下 / 上スワイプ: ドロップ\n左スワイプ: 右移動 / 右スワイプ: 左移動\n左右端タップ or 45°傾き: 回転");
+        noLookOverlay.setText("NO-LOOK TOUCH PAD\n上スワイプ: ドロップ\n左スワイプ: 右移動 / 右スワイプ: 左移動\n左右端タップ or 45°傾き: 回転");
         noLookOverlay.setTextColor(0x66FFFFFF);
         noLookOverlay.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         noLookOverlay.setGravity(Gravity.CENTER);
