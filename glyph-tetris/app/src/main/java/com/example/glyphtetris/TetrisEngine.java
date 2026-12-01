@@ -1,433 +1,367 @@
 package com.example.glyphtetris;
 
-import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Random;
 
 /**
- * Android非依存のテトリスエンジン。
- * SRS回転・ウォールキック・7-bag・ロックディレイ・ライン消去演出に対応。
- * 座標は左上原点、yは下向き。
+ * 円形Glyph全体(isLed(n, x, y))をプレイフィールドとして扱う自由形状テトリスエンジン。
+ * - 長方形の枠は一切なく、円形LEDの外周(段差を含む)そのものが壁と床になる
+ * - 各行 y の有効LEDがすべて埋まるとライン消去
+ * - ソフトドロップは 45ms/マス の連続高速落下
+ * - 着弾後の確定猶予は 1000ms(1.0秒)
  */
 public final class TetrisEngine {
 
     public enum State { PLAYING, CLEARING, GAME_OVER }
 
-    public static final int EMPTY = 0, I = 1, O = 2, T = 3, S = 4, Z = 5, J = 6, L = 7;
-
-    public static final long CLEAR_MS = 320;
-    private static final long LOCK_MS = 500;
-    private static final long SOFT_DROP_MS = 45;
+    private static final long SOFT_DROP_INTERVAL_MS = 45L;
+    private static final long LOCK_DELAY_MS = 1000L;
     private static final int MAX_LOCK_RESETS = 15;
-    private static final int[] LINE_SCORE = {0, 100, 300, 500, 800};
+    private static final long CLEAR_ANIM_MS = 280L;
 
-    /** SRSのスポーン姿勢(I/Oは4x4、他は3x3のボックス内座標 {x, y})。 */
-    private static final int[][][] BASE = {
-            null,
-            {{0, 1}, {1, 1}, {2, 1}, {3, 1}}, // I
-            {{1, 0}, {2, 0}, {1, 1}, {2, 1}}, // O
-            {{1, 0}, {0, 1}, {1, 1}, {2, 1}}, // T
-            {{1, 0}, {2, 0}, {0, 1}, {1, 1}}, // S
-            {{0, 0}, {1, 0}, {1, 1}, {2, 1}}, // Z
-            {{0, 0}, {0, 1}, {1, 1}, {2, 1}}, // J
-            {{2, 0}, {0, 1}, {1, 1}, {2, 1}}, // L
+    private static final int[][][][] SHAPES = {
+        // I
+        {{{0,1},{1,1},{2,1},{3,1}}, {{2,0},{2,1},{2,2},{2,3}}, {{0,2},{1,2},{2,2},{3,2}}, {{1,0},{1,1},{1,2},{1,3}}},
+        // O
+        {{{1,0},{2,0},{1,1},{2,1}}, {{1,0},{2,0},{1,1},{2,1}}, {{1,0},{2,0},{1,1},{2,1}}, {{1,0},{2,0},{1,1},{2,1}}},
+        // T
+        {{{1,0},{0,1},{1,1},{2,1}}, {{1,0},{1,1},{2,1},{1,2}}, {{0,1},{1,1},{2,1},{1,2}}, {{1,0},{0,1},{1,1},{1,2}}},
+        // S
+        {{{1,0},{2,0},{0,1},{1,1}}, {{1,0},{1,1},{2,1},{2,2}}, {{1,1},{2,1},{0,2},{1,2}}, {{0,0},{0,1},{1,1},{1,2}}},
+        // Z
+        {{{0,0},{1,0},{1,1},{2,1}}, {{2,0},{1,1},{2,1},{1,2}}, {{0,1},{1,1},{1,2},{2,2}}, {{1,0},{0,1},{1,1},{0,2}}},
+        // J
+        {{{0,0},{0,1},{1,1},{2,1}}, {{1,0},{2,0},{1,1},{1,2}}, {{0,1},{1,1},{2,1},{2,2}}, {{1,0},{1,1},{0,2},{1,2}}},
+        // L
+        {{{2,0},{0,1},{1,1},{2,1}}, {{1,0},{1,1},{1,2},{2,2}}, {{0,1},{1,1},{2,1},{0,2}}, {{0,0},{1,0},{1,1},{1,2}}}
     };
 
-    /** SHAPES[type][rotation] = 4セル。 */
-    private static final int[][][][] SHAPES = new int[8][4][][];
-
-    static {
-        for (int t = 1; t <= 7; t++) {
-            int n = boxSize(t);
-            SHAPES[t][0] = BASE[t];
-            for (int r = 1; r < 4; r++) {
-                SHAPES[t][r] = rotateCw(SHAPES[t][r - 1], n);
-            }
-        }
-    }
-
-    // ウォールキック表(wiki記載のy-up表記 {dx, dy})。使用時にyを反転する。
-    // 順序: 0>1, 1>0, 1>2, 2>1, 2>3, 3>2, 3>0, 0>3
-    private static final int[][][] KICK_JLSTZ = {
-            {{0, 0}, {-1, 0}, {-1, 1}, {0, -2}, {-1, -2}},
-            {{0, 0}, {1, 0}, {1, -1}, {0, 2}, {1, 2}},
-            {{0, 0}, {1, 0}, {1, -1}, {0, 2}, {1, 2}},
-            {{0, 0}, {-1, 0}, {-1, 1}, {0, -2}, {-1, -2}},
-            {{0, 0}, {1, 0}, {1, 1}, {0, -2}, {1, -2}},
-            {{0, 0}, {-1, 0}, {-1, -1}, {0, 2}, {-1, 2}},
-            {{0, 0}, {-1, 0}, {-1, -1}, {0, 2}, {-1, 2}},
-            {{0, 0}, {1, 0}, {1, 1}, {0, -2}, {1, -2}},
-    };
-    private static final int[][][] KICK_I = {
-            {{0, 0}, {-2, 0}, {1, 0}, {-2, -1}, {1, 2}},
-            {{0, 0}, {2, 0}, {-1, 0}, {2, 1}, {-1, -2}},
-            {{0, 0}, {-1, 0}, {2, 0}, {-1, 2}, {2, -1}},
-            {{0, 0}, {1, 0}, {-2, 0}, {1, -2}, {-2, 1}},
-            {{0, 0}, {2, 0}, {-1, 0}, {2, 1}, {-1, -2}},
-            {{0, 0}, {-2, 0}, {1, 0}, {-2, -1}, {1, 2}},
-            {{0, 0}, {1, 0}, {-2, 0}, {1, -2}, {-2, 1}},
-            {{0, 0}, {-1, 0}, {2, 0}, {-1, 2}, {2, -1}},
+    private static final int[][][] NEXT_SHAPES = {
+        {{0,0},{1,0},{2,0},{3,0}},
+        {{1,0},{2,0},{1,1},{2,1}},
+        {{1,0},{0,1},{1,1},{2,1}},
+        {{1,0},{2,0},{0,1},{1,1}},
+        {{0,0},{1,0},{1,1},{2,1}},
+        {{0,0},{0,1},{1,1},{2,1}},
+        {{2,0},{0,1},{1,1},{2,1}}
     };
 
-    private static int boxSize(int type) {
-        return (type == I || type == O) ? 4 : 3;
-    }
+    private final int n;
+    private final int[][] grid;
+    private final boolean[] clearingRows;
+    private final Random random;
+    private final List<Integer> bag = new ArrayList<>();
 
-    private static int[][] rotateCw(int[][] cells, int n) {
-        int[][] out = new int[cells.length][2];
-        for (int i = 0; i < cells.length; i++) {
-            out[i][0] = n - 1 - cells[i][1];
-            out[i][1] = cells[i][0];
-        }
-        return out;
-    }
-
-    private static int kickIndex(int from, int to) {
-        if (from == 0 && to == 1) return 0;
-        if (from == 1 && to == 0) return 1;
-        if (from == 1 && to == 2) return 2;
-        if (from == 2 && to == 1) return 3;
-        if (from == 2 && to == 3) return 4;
-        if (from == 3 && to == 2) return 5;
-        if (from == 3 && to == 0) return 6;
-        return 7; // 0>3
-    }
-
-    private final int w, h;
-    private final Random rnd;
-    private final boolean[] clearRows;
-    private final int[] bag = new int[7];
-    private int bagPos = 7;
-
-    private int[][] grid;
     private State state = State.PLAYING;
-    private boolean paused;
-    private boolean softDrop;
+    private boolean paused = false;
+    private boolean softDrop = false;
 
-    private int curType, curRot, px, py, nextType;
-    private long gravityAcc, lockTimer, clearTimer;
-    private int lockResets, pendingClear;
-    private int score, lines, level;
+    private int curType;
+    private int curRot;
+    private int curX;
+    private int curY;
+    private int nextType;
 
-    public TetrisEngine(int width, int height, long seed) {
-        this.w = width;
-        this.h = height;
-        this.rnd = new Random(seed);
-        this.clearRows = new boolean[height];
+    private long fallTimerMs = 0L;
+    private long lockTimerMs = 0L;
+    private int lockResets = 0;
+    private long clearTimerMs = 0L;
+
+    private int score = 0;
+    private int lines = 0;
+    private int level = 1;
+
+    public TetrisEngine(int n, long seed) {
+        this.n = n;
+        this.grid = new int[n][n];
+        this.clearingRows = new boolean[n];
+        this.random = new Random(seed);
         reset();
     }
 
+    /** 既存の MainActivity(composer.boardW, composer.boardH, seed) 呼び出しとの互換用。 */
+    public TetrisEngine(int width, int height, long seed) {
+        this(width, seed);
+    }
+
     public void reset() {
-        grid = new int[h][w];
-        Arrays.fill(clearRows, false);
-        state = State.PLAYING;
-        paused = false;
-        softDrop = false;
+        for (int y = 0; y < n; y++) {
+            clearingRows[y] = false;
+            for (int x = 0; x < n; x++) grid[y][x] = 0;
+        }
+        bag.clear();
         score = 0;
         lines = 0;
         level = 1;
-        pendingClear = 0;
-        clearTimer = 0;
-        bagPos = 7;
-        nextType = nextFromBag();
-        spawn();
+        paused = false;
+        softDrop = false;
+        state = State.PLAYING;
+        nextType = drawFromBag();
+        spawnNext();
     }
-
-    // ---------------------------------------------------------------- 入力
-
-    public boolean moveLeft() {
-        return move(-1);
-    }
-
-    public boolean moveRight() {
-        return move(1);
-    }
-
-    private boolean move(int dx) {
-        if (!canControl()) return false;
-        if (!fits(curType, curRot, px + dx, py)) return false;
-        px += dx;
-        onPieceMoved();
-        return true;
-    }
-
-    public boolean rotateCw() {
-        return rotate(1);
-    }
-
-    public boolean rotateCcw() {
-        return rotate(-1);
-    }
-
-    private boolean rotate(int dir) {
-        if (!canControl() || curType == O) return false;
-        int to = (curRot + dir + 4) % 4;
-        int[][][] table = (curType == I) ? KICK_I : KICK_JLSTZ;
-        int[][] kicks = table[kickIndex(curRot, to)];
-        for (int[] k : kicks) {
-            int nx = px + k[0];
-            int ny = py - k[1]; // y-up表 → y-down
-            if (fits(curType, to, nx, ny)) {
-                curRot = to;
-                px = nx;
-                py = ny;
-                onPieceMoved();
-                return true;
-            }
-        }
-        return false;
-    }
-
-    public void setSoftDrop(boolean on) {
-        softDrop = on;
-    }
-
-    public void hardDrop() {
-        if (!canControl()) return;
-        int d = ghostDrop();
-        py += d;
-        score += 2 * d;
-        lockPiece();
-    }
-
-    public void setPaused(boolean p) {
-        if (state == State.GAME_OVER) return;
-        paused = p;
-        if (p) softDrop = false;
-    }
-
-    public void togglePause() {
-        setPaused(!paused);
-    }
-
-    // ---------------------------------------------------------------- 時間経過
 
     public void update(long dtMs) {
         if (paused || state == State.GAME_OVER) return;
+
         if (state == State.CLEARING) {
-            clearTimer += dtMs;
-            if (clearTimer >= CLEAR_MS) finishClear();
+            clearTimerMs += dtMs;
+            if (clearTimerMs >= CLEAR_ANIM_MS) {
+                finishClearingRows();
+                state = State.PLAYING;
+                spawnNext();
+            }
             return;
         }
-        if (curType == EMPTY) return;
 
-        if (isGrounded()) {
-            gravityAcc = 0;
-            lockTimer += dtMs;
-            if (lockTimer >= LOCK_MS) lockPiece();
-            return;
+        long interval = softDrop
+                ? Math.min(SOFT_DROP_INTERVAL_MS, normalDropIntervalMs())
+                : normalDropIntervalMs();
+
+        fallTimerMs += dtMs;
+        while (fallTimerMs >= interval) {
+            fallTimerMs -= interval;
+            if (canPlace(curType, curRot, curX, curY + 1)) {
+                curY++;
+                if (softDrop) score += 1;
+            } else {
+                fallTimerMs = 0L;
+                break;
+            }
         }
-        long interval = gravityMs();
-        if (softDrop) interval = Math.min(interval, SOFT_DROP_MS);
-        gravityAcc += dtMs;
-        while (gravityAcc >= interval && !isGrounded()) {
-            py++;
-            gravityAcc -= interval;
-            if (softDrop) score += 1;
-        }
-        if (isGrounded()) {
-            gravityAcc = 0;
-            lockTimer = 0;
-        }
-    }
 
-    private long gravityMs() {
-        double sec = Math.pow(0.8 - (level - 1) * 0.007, level - 1);
-        return Math.max(30L, (long) (sec * 1000));
-    }
-
-    // ---------------------------------------------------------------- 内部処理
-
-    private boolean canControl() {
-        return state == State.PLAYING && !paused && curType != EMPTY;
-    }
-
-    private boolean fits(int type, int rot, int x0, int y0) {
-        for (int[] c : SHAPES[type][rot]) {
-            int x = x0 + c[0];
-            int y = y0 + c[1];
-            if (x < 0 || x >= w || y >= h) return false;
-            if (y >= 0 && grid[y][x] != 0) return false;
-        }
-        return true;
-    }
-
-    private boolean isGrounded() {
-        return !fits(curType, curRot, px, py + 1);
-    }
-
-    private void onPieceMoved() {
-        if (isGrounded()) {
-            if (lockResets < MAX_LOCK_RESETS) {
-                lockTimer = 0;
-                lockResets++;
+        if (!canPlace(curType, curRot, curX, curY + 1)) {
+            lockTimerMs += dtMs;
+            if (lockTimerMs >= LOCK_DELAY_MS) {
+                lockPiece();
             }
         } else {
-            lockTimer = 0;
+            lockTimerMs = 0L;
         }
     }
 
-    private int ghostDrop() {
-        int d = 0;
-        while (fits(curType, curRot, px, py + d + 1)) d++;
-        return d;
+    private long normalDropIntervalMs() {
+        return Math.max(90L, 800L - (level - 1) * 65L);
     }
 
-    private void spawn() {
-        curType = nextType;
-        nextType = nextFromBag();
-        curRot = 0;
-        int n = boxSize(curType);
-        px = (w - n) / 2;
-        int minY = 99;
-        for (int[] c : SHAPES[curType][0]) minY = Math.min(minY, c[1]);
-        py = -minY;
-        gravityAcc = 0;
-        lockTimer = 0;
-        lockResets = 0;
-        if (!fits(curType, 0, px, py)) {
-            state = State.GAME_OVER;
+    public void setSoftDrop(boolean active) {
+        if (this.softDrop == active) return;
+        this.softDrop = active;
+        if (active && !paused && state == State.PLAYING) {
+            if (canPlace(curType, curRot, curX, curY + 1)) {
+                curY++;
+                score += 1;
+                fallTimerMs = 0L;
+            }
         }
+    }
+
+    public void moveLeft() {
+        if (paused || state != State.PLAYING) return;
+        if (canPlace(curType, curRot, curX - 1, curY)) {
+            curX--;
+            onGroundMoved();
+        }
+    }
+
+    public void moveRight() {
+        if (paused || state != State.PLAYING) return;
+        if (canPlace(curType, curRot, curX + 1, curY)) {
+            curX++;
+            onGroundMoved();
+        }
+    }
+
+    public void rotateCw() { rotate(1); }
+    public void rotateCcw() { rotate(3); }
+
+    private void rotate(int delta) {
+        if (paused || state != State.PLAYING) return;
+        int nextRot = (curRot + delta) % 4;
+        // 円形の段差壁・床付近でも回転しやすいようキック候補を広めに試す
+        int[][] kicks = {
+            {0, 0}, {-1, 0}, {1, 0}, {0, -1},
+            {-2, 0}, {2, 0}, {-1, -1}, {1, -1}, {0, -2}
+        };
+        for (int[] k : kicks) {
+            if (canPlace(curType, nextRot, curX + k[0], curY + k[1])) {
+                curRot = nextRot;
+                curX += k[0];
+                curY += k[1];
+                onGroundMoved();
+                return;
+            }
+        }
+    }
+
+    private void onGroundMoved() {
+        if (lockResets < MAX_LOCK_RESETS) {
+            lockTimerMs = 0L;
+            lockResets++;
+        }
+    }
+
+    public void hardDrop() {
+        if (paused || state != State.PLAYING) return;
+        int dropped = 0;
+        while (canPlace(curType, curRot, curX, curY + 1)) {
+            curY++;
+            dropped++;
+        }
+        score += dropped * 2;
+        lockPiece();
     }
 
     private void lockPiece() {
-        boolean overflow = false;
         for (int[] c : SHAPES[curType][curRot]) {
-            int x = px + c[0];
-            int y = py + c[1];
-            if (y < 0) {
-                overflow = true;
-                continue;
+            int gx = curX + c[0];
+            int gy = curY + c[1];
+            if (gy < 0) {
+                state = State.GAME_OVER;
+                return;
             }
-            grid[y][x] = curType;
+            if (GlyphFrameComposer.isLed(n, gx, gy)) {
+                grid[gy][gx] = curType + 1;
+            }
         }
-        curType = EMPTY;
-        softDrop = softDrop && !overflow;
-        if (overflow) {
-            state = State.GAME_OVER;
-            return;
-        }
-        int n = 0;
-        for (int y = 0; y < h; y++) {
+
+        // 各行の「実在LED」がすべて埋まっているか判定
+        int fullCount = 0;
+        for (int y = 0; y < n; y++) {
+            int ledCount = 0;
             boolean full = true;
-            for (int x = 0; x < w; x++) {
+            for (int x = 0; x < n; x++) {
+                if (!GlyphFrameComposer.isLed(n, x, y)) continue;
+                ledCount++;
                 if (grid[y][x] == 0) {
                     full = false;
                     break;
                 }
             }
-            clearRows[y] = full;
-            if (full) n++;
+            clearingRows[y] = (ledCount > 0 && full);
+            if (clearingRows[y]) fullCount++;
         }
-        if (n > 0) {
-            pendingClear = n;
-            clearTimer = 0;
+
+        if (fullCount > 0) {
             state = State.CLEARING;
+            clearTimerMs = 0L;
+            int[] pts = {0, 100, 300, 500, 800};
+            score += pts[Math.min(4, fullCount)] * level;
+            lines += fullCount;
+            level = 1 + (lines / 10);
         } else {
-            spawn();
+            spawnNext();
         }
     }
 
-    private void finishClear() {
-        int[][] ng = new int[h][w];
-        int dst = h - 1;
-        for (int src = h - 1; src >= 0; src--) {
-            if (clearRows[src]) continue;
-            ng[dst--] = grid[src];
-        }
-        grid = ng;
-        int n = Math.min(pendingClear, 4);
-        lines += pendingClear;
-        score += LINE_SCORE[n] * level;
-        level = Math.min(15, lines / 10 + 1);
-        pendingClear = 0;
-        Arrays.fill(clearRows, false);
-        state = State.PLAYING;
-        spawn();
-    }
-
-    private int nextFromBag() {
-        if (bagPos >= 7) {
-            for (int i = 0; i < 7; i++) bag[i] = i + 1;
-            for (int i = 6; i > 0; i--) {
-                int j = rnd.nextInt(i + 1);
-                int tmp = bag[i];
-                bag[i] = bag[j];
-                bag[j] = tmp;
+    /**
+     * 円形の下半分では下の行ほど横幅が狭くなるため、
+     * 消去後にブロックが円の外(非LED)へ落ちないよう有効LED範囲内で着地させる。
+     */
+    private void finishClearingRows() {
+        int[][] nextGrid = new int[n][n];
+        int shift = 0;
+        for (int readY = n - 1; readY >= 0; readY--) {
+            if (clearingRows[readY]) {
+                shift++;
+                clearingRows[readY] = false;
+                continue;
             }
-            bagPos = 0;
+            int idealY = readY + shift;
+            for (int x = 0; x < n; x++) {
+                int val = grid[readY][x];
+                if (val == 0) continue;
+                int targetY = idealY;
+                while (targetY > readY && (!GlyphFrameComposer.isLed(n, x, targetY) || nextGrid[targetY][x] != 0)) {
+                    targetY--;
+                }
+                if (GlyphFrameComposer.isLed(n, x, targetY)) {
+                    nextGrid[targetY][x] = val;
+                }
+            }
         }
-        return bag[bagPos++];
+        for (int y = 0; y < n; y++) {
+            System.arraycopy(nextGrid[y], 0, grid[y], 0, n);
+        }
     }
 
-    // ---------------------------------------------------------------- 描画用の参照
+    private void spawnNext() {
+        curType = nextType;
+        nextType = drawFromBag();
+        curRot = 0;
+        curX = (n - 4) / 2;
+        // 円の頂点(y=0)は横幅が狭く左右に動けないため、十分な横幅がある位置から出現させる
+        curY = Math.max(1, n / 8);
+        fallTimerMs = 0L;
+        lockTimerMs = 0L;
+        lockResets = 0;
 
-    public int getWidth() { return w; }
-    public int getHeight() { return h; }
+        if (!canPlace(curType, curRot, curX, curY)) {
+            state = State.GAME_OVER;
+        }
+    }
+
+    /**
+     * 長方形の壁・床判定は一切使わず、isLed(n, gx, gy) の円形境界だけで判定する。
+     */
+    private boolean canPlace(int type, int rot, int px, int py) {
+        for (int[] c : SHAPES[type][rot]) {
+            int gx = px + c[0];
+            int gy = py + c[1];
+            if (gy < 0) {
+                if (gx < 0 || gx >= n) return false;
+                continue;
+            }
+            if (!GlyphFrameComposer.isLed(n, gx, gy)) return false;
+            if (grid[gy][gx] != 0) return false;
+        }
+        return true;
+    }
+
+    private int drawFromBag() {
+        if (bag.isEmpty()) {
+            for (int i = 0; i < 7; i++) bag.add(i);
+            Collections.shuffle(bag, random);
+        }
+        return bag.remove(bag.size() - 1);
+    }
+
     public State getState() { return state; }
     public boolean isPaused() { return paused; }
+    public void setPaused(boolean p) { this.paused = p; }
+    public void togglePause() { if (state != State.GAME_OVER) this.paused = !this.paused; }
     public int getScore() { return score; }
     public int getLines() { return lines; }
     public int getLevel() { return level; }
+    public int getCell(int x, int y) { return grid[y][x]; }
+    public boolean isClearingRow(int y) { return clearingRows[y]; }
 
-    /** 固定済みセル(0=空, 1..7=ピース種別)。 */
-    public int getCell(int x, int y) {
-        return grid[y][x];
-    }
-
-    public boolean isClearingRow(int y) {
-        return clearRows[y];
-    }
-
-    /** 操作中ピースの絶対座標(4セル)。ピースが無い間はnull。yは負になりうる。 */
     public int[][] activeCells() {
-        if (curType == EMPTY) return null;
-        return absolute(curType, curRot, px, py);
+        if (state != State.PLAYING) return null;
+        int[][] raw = SHAPES[curType][curRot];
+        int[][] out = new int[4][2];
+        for (int i = 0; i < 4; i++) {
+            out[i][0] = curX + raw[i][0];
+            out[i][1] = curY + raw[i][1];
+        }
+        return out;
     }
 
-    /** 落下予測位置(ゴースト)。 */
     public int[][] ghostCells() {
-        if (curType == EMPTY) return null;
-        return absolute(curType, curRot, px, py + ghostDrop());
+        if (state != State.PLAYING) return null;
+        int gy = curY;
+        while (canPlace(curType, curRot, curX, gy + 1)) gy++;
+        int[][] raw = SHAPES[curType][curRot];
+        int[][] out = new int[4][2];
+        for (int i = 0; i < 4; i++) {
+            out[i][0] = curX + raw[i][0];
+            out[i][1] = gy + raw[i][1];
+        }
+        return out;
     }
 
-    /** NEXTピースを左上(0,0)基準の4x4に正規化したセル。 */
     public int[][] nextCells() {
-        int[][] src = SHAPES[nextType][0];
-        int minX = 99, minY = 99;
-        for (int[] c : src) {
-            minX = Math.min(minX, c[0]);
-            minY = Math.min(minY, c[1]);
-        }
-        int[][] out = new int[4][2];
-        for (int i = 0; i < 4; i++) {
-            out[i][0] = src[i][0] - minX;
-            out[i][1] = src[i][1] - minY;
-        }
-        return out;
-    }
-
-    private static int[][] absolute(int type, int rot, int x0, int y0) {
-        int[][] out = new int[4][2];
-        for (int i = 0; i < 4; i++) {
-            out[i][0] = x0 + SHAPES[type][rot][i][0];
-            out[i][1] = y0 + SHAPES[type][rot][i][1];
-        }
-        return out;
-    }
-
-    // ---------------------------------------------------------------- テスト用
-
-    int[][] gridForTest() {
-        return grid;
-    }
-
-    void forcePieceForTest(int type, int x, int y, int rot) {
-        curType = type;
-        px = x;
-        py = y;
-        curRot = rot;
-        lockTimer = 0;
-        gravityAcc = 0;
-        lockResets = 0;
+        return NEXT_SHAPES[nextType];
     }
 }
