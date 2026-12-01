@@ -109,8 +109,13 @@ public final class TetrisEngine {
             clearTimerMs += dtMs;
             if (clearTimerMs >= CLEAR_ANIM_MS) {
                 finishClearingRows();
-                state = State.PLAYING;
-                spawnNext();
+                // 円形の段差落下によって新たに揃った行があれば即座に連鎖消去する
+                if (checkAndMarkFullRows()) {
+                    clearTimerMs = 0L;
+                } else {
+                    state = State.PLAYING;
+                    spawnNext();
+                }
             }
             return;
         }
@@ -226,7 +231,18 @@ public final class TetrisEngine {
             }
         }
 
-        // 各行の「実在LED」がすべて埋まっているか判定
+        if (checkAndMarkFullRows()) {
+            state = State.CLEARING;
+            clearTimerMs = 0L;
+        } else {
+            spawnNext();
+        }
+    }
+
+    /**
+     * 各行の「実在LED」がすべて埋まっているか判定し、揃った行があればスコアを加算して true を返す。
+     */
+    private boolean checkAndMarkFullRows() {
         int fullCount = 0;
         for (int y = 0; y < n; y++) {
             int ledCount = 0;
@@ -244,15 +260,13 @@ public final class TetrisEngine {
         }
 
         if (fullCount > 0) {
-            state = State.CLEARING;
-            clearTimerMs = 0L;
             int[] pts = {0, 100, 300, 500, 800};
             score += pts[Math.min(4, fullCount)] * level;
             lines += fullCount;
             level = 1 + (lines / 10);
-        } else {
-            spawnNext();
+            return true;
         }
+        return false;
     }
 
     /**
