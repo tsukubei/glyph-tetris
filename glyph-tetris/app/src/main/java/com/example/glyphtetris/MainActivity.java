@@ -319,12 +319,12 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
             if (!nlSwiped && action == MotionEvent.ACTION_UP) {
                 float screenW = getResources().getDisplayMetrics().widthPixels;
                 if (nlDownX < screenW * NO_LOOK_EDGE_RATIO) {
-                    // 画面左端をタップ -> 左反時計回り
-                    engine.rotateCcw();
+                    // 画面左端をタップ -> 右時計回り
+                    engine.rotateCw();
                     triggerHaptic();
                 } else if (nlDownX > screenW * (1f - NO_LOOK_EDGE_RATIO)) {
-                    // 画面右端をタップ -> 右時計回り
-                    engine.rotateCw();
+                    // 画面右端をタップ -> 左反時計回り
+                    engine.rotateCcw();
                     triggerHaptic();
                 }
             }
