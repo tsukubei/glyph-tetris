@@ -1,7 +1,10 @@
 package com.example.glyphtetris;
 
 import android.app.Activity;
+import android.content.Context;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
@@ -40,6 +43,8 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
     private TetrisEngine engine;
 
     private GlyphPreviewView preview;
+    private NextPieceView nextView;
+    private View lockBar;
     private TextView hud;
     private TextView status;
     private TextView pauseBtn;
@@ -54,6 +59,9 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
     private int[] lastSent;
     private long lastSentMs;
     private String lastHud = "";
+    private int[][] lastNextCells;
+    private long groundedStartMs = -1;
+    private float lastLockProgress = -1f;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -68,7 +76,7 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
         });
         int n = bridge.getMatrixLength() > 0 ? bridge.getMatrixLength() : 25;
         composer = new GlyphFrameComposer(n);
-        engine = new TetrisEngine(composer.boardW, composer.boardH, System.nanoTime());
+        engine = new TetrisEngine(n, System.nanoTime());
         engine.setPaused(true); // 開始ボタンを押すまで動かさない
 
         setContentView(buildUi(n));
@@ -112,6 +120,9 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
         lastFrame = null;
         lastSent = null;
         lastHud = "";
+        lastNextCells = null;
+        groundedStartMs = -1;
+        lastLockProgress = -1f;
     }
 
     // ------------------------------------------------------------------ ゲームループ
@@ -168,6 +179,34 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
             hud.setText(s);
             pauseBtn.setText(started && engine.isPaused() ? "RESUME" : "PAUSE");
         }
+
+        // NEXT表示の更新（既存の nextCells() のみを使用して互換性を確保）
+        int[][] nextCells = engine.nextCells();
+        if (!Arrays.deepEquals(nextCells, lastNextCells)) {
+            lastNextCells = nextCells;
+            nextView.setCells(nextCells);
+        }
+
+        // 着弾後の確定猶予バー(白色)の更新（activeCells と ghostCells の一致で着弾判定）
+        float lockProgress = 0f;
+        if (started && !engine.isPaused() && engine.getState() == TetrisEngine.State.PLAYING) {
+            int[][] act = engine.activeCells();
+            int[][] ghost = engine.ghostCells();
+            if (act != null && Arrays.deepEquals(act, ghost)) {
+                long now = SystemClock.uptimeMillis();
+                if (groundedStartMs < 0) groundedStartMs = now;
+                lockProgress = Math.min(1f, (now - groundedStartMs) / 1000f);
+            } else {
+                groundedStartMs = -1;
+            }
+        } else {
+            groundedStartMs = -1;
+        }
+        if (Math.abs(lockProgress - lastLockProgress) > 0.005f) {
+            lastLockProgress = lockProgress;
+            lockBar.setPivotX(0f);
+            lockBar.setScaleX(lockProgress);
+        }
     }
 
     private static String deviceName(int matrixLength) {
@@ -222,7 +261,7 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
 
         root.addView(top, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 5f));
 
-        // 中: 状態表示とPAUSE/RESTART
+        // 中: 状態表示・NEXT表示・猶予バー・PAUSE/RESTART
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
@@ -230,10 +269,56 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
         LinearLayout info = new LinearLayout(this);
         info.setOrientation(LinearLayout.VERTICAL);
         status = label(12, 0xFF8E8E93);
-        hud = label(16, Color.WHITE);
-        hud.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         info.addView(status);
-        info.addView(hud);
+
+        // スコア行の右側にNEXT表示を配置
+        LinearLayout scoreRow = new LinearLayout(this);
+        scoreRow.setOrientation(LinearLayout.HORIZONTAL);
+        scoreRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        hud = label(15, Color.WHITE);
+        hud.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        scoreRow.addView(hud, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout nextBox = new LinearLayout(this);
+        nextBox.setOrientation(LinearLayout.HORIZONTAL);
+        nextBox.setGravity(Gravity.CENTER_VERTICAL);
+        nextBox.setBackground(rounded(0xFF18181C));
+        nextBox.setPadding(dp(6), dp(3), dp(6), dp(3));
+
+        TextView nextLabel = label(9, 0xFF8E8E93);
+        nextLabel.setText("NEXT");
+        nextLabel.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        nextBox.addView(nextLabel);
+
+        nextView = new NextPieceView(this);
+        LinearLayout.LayoutParams nvParams = new LinearLayout.LayoutParams(dp(32), dp(16));
+        nvParams.leftMargin = dp(4);
+        nextBox.addView(nextView, nvParams);
+
+        LinearLayout.LayoutParams nbParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nbParams.rightMargin = dp(8);
+        scoreRow.addView(nextBox, nbParams);
+        info.addView(scoreRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // 着弾してからの確定猶予バー(白色)
+        FrameLayout lockTrack = new FrameLayout(this);
+        lockTrack.setBackground(rounded(0x1AFFFFFF));
+        lockBar = new View(this);
+        lockBar.setBackgroundColor(Color.WHITE);
+        lockBar.setPivotX(0f);
+        lockBar.setScaleX(0f);
+        lockTrack.addView(lockBar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout.LayoutParams ltParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(3));
+        ltParams.topMargin = dp(4);
+        ltParams.rightMargin = dp(8);
+        info.addView(lockTrack, ltParams);
+
         bar.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         pauseBtn = button("PAUSE", BTN_DARK, 13);
@@ -250,9 +335,9 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
                 startGame();
             }
         });
-        bar.addView(pauseBtn, new LinearLayout.LayoutParams(dp(92), dp(40)));
-        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(dp(92), dp(40));
-        rp.leftMargin = dp(8);
+        bar.addView(pauseBtn, new LinearLayout.LayoutParams(dp(84), dp(40)));
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(dp(84), dp(40));
+        rp.leftMargin = dp(6);
         bar.addView(restartBtn, rp);
         root.addView(bar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -378,5 +463,43 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
 
     private int dp(int v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    /** HUDに次のミノ(4x2のLEDドット)を描画する軽量ビュー。 */
+    private static final class NextPieceView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private int[][] cells;
+
+        NextPieceView(Context context) {
+            super(context);
+        }
+
+        void setCells(int[][] cells) {
+            this.cells = cells;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float cellW = getWidth() / 4f;
+            float cellH = getHeight() / 2f;
+            float r = Math.min(cellW, cellH) * 0.34f;
+            for (int y = 0; y < 2; y++) {
+                for (int x = 0; x < 4; x++) {
+                    boolean lit = false;
+                    if (cells != null) {
+                        for (int[] c : cells) {
+                            if (c[0] == x && c[1] == y) {
+                                lit = true;
+                                break;
+                            }
+                        }
+                    }
+                    paint.setColor(lit ? Color.WHITE : 0x22FFFFFF);
+                    canvas.drawCircle((x + 0.5f) * cellW, (y + 0.5f) * cellH, r, paint);
+                }
+            }
+        }
     }
 }
