@@ -196,6 +196,9 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
         if (controls != null) {
             controls.setVisibility(enabled ? View.INVISIBLE : View.VISIBLE);
         }
+        if (restartBtn != null) {
+            restartBtn.setVisibility(enabled ? View.GONE : View.VISIBLE);
+        }
         if (noLookOverlay != null) {
             noLookOverlay.setVisibility(enabled ? View.VISIBLE : View.GONE);
         }
