@@ -290,7 +290,9 @@ public final class TetrisEngine {
         curType = nextType;
         nextType = drawFromBag();
         curRot = 0;
-        curX = (n - 4) / 2;
+        // 円の中心(25x25なら12, 13x13なら6)にミノの重心がピッタリ合うようにX座標を補正
+        // Iミノ(幅4: 0..3)とOミノ(中央2: 1..2)は (n - 4) / 2、3幅ミノ(T,S,Z,J,L: 0..2)は (n - 3) / 2
+        curX = (curType == 0 || curType == 1) ? (n - 4) / 2 : (n - 3) / 2;
         // 円の頂点(y=0)は横幅が狭く左右に動けないため、十分な横幅がある位置から出現させる
         curY = Math.max(1, n / 8);
         fallTimerMs = 0L;
