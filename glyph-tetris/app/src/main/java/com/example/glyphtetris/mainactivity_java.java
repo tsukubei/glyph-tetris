@@ -59,7 +59,8 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
     private int[] lastSent;
     private long lastSentMs;
     private String lastHud = "";
-    private int lastNextType = -1;
+    private int[][] lastNextCells;
+    private long groundedStartMs = -1;
     private float lastLockProgress = -1f;
 
     @Override
@@ -119,7 +120,8 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
         lastFrame = null;
         lastSent = null;
         lastHud = "";
-        lastNextType = -1;
+        lastNextCells = null;
+        groundedStartMs = -1;
         lastLockProgress = -1f;
     }
 
@@ -178,15 +180,28 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
             pauseBtn.setText(started && engine.isPaused() ? "RESUME" : "PAUSE");
         }
 
-        // NEXT表示の更新
-        int nextType = engine.getNextType();
-        if (nextType != lastNextType) {
-            lastNextType = nextType;
-            nextView.setCells(engine.nextCells());
+        // NEXT表示の更新（既存の nextCells() のみを使用して互換性を確保）
+        int[][] nextCells = engine.nextCells();
+        if (!Arrays.deepEquals(nextCells, lastNextCells)) {
+            lastNextCells = nextCells;
+            nextView.setCells(nextCells);
         }
 
-        // 着弾後の確定猶予バー(白色)の更新
-        float lockProgress = started ? engine.getLockProgress() : 0f;
+        // 着弾後の確定猶予バー(白色)の更新（activeCells と ghostCells の一致で着弾判定）
+        float lockProgress = 0f;
+        if (started && !engine.isPaused() && engine.getState() == TetrisEngine.State.PLAYING) {
+            int[][] act = engine.activeCells();
+            int[][] ghost = engine.ghostCells();
+            if (act != null && Arrays.deepEquals(act, ghost)) {
+                long now = SystemClock.uptimeMillis();
+                if (groundedStartMs < 0) groundedStartMs = now;
+                lockProgress = Math.min(1f, (now - groundedStartMs) / 1000f);
+            } else {
+                groundedStartMs = -1;
+            }
+        } else {
+            groundedStartMs = -1;
+        }
         if (Math.abs(lockProgress - lastLockProgress) > 0.005f) {
             lastLockProgress = lockProgress;
             lockBar.setPivotX(0f);

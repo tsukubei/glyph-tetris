@@ -9,10 +9,12 @@ package com.example.glyphtetris;
  */
 public final class GlyphFrameComposer {
 
-    // 操作中ミノ(255)の視認性を高めるため、着弾予定(14)と固定ブロック(115)の輝度を抑える
+    // プロジェクト内の他クラス(GlyphPreviewView等)からの参照互換用に定数を維持
+    public static final int BR_FLOOR = 40;
     public static final int BR_LOCKED = 115;
     public static final int BR_ACTIVE = 255;
     public static final int BR_GHOST = 14;
+    public static final int BR_NEXT = 90;
 
     // ---- ゲームオーバー演出: 弱い点滅×3 → 全点灯 → 上から下へフェードアウト
     public static final int BR_BLINK = 70;

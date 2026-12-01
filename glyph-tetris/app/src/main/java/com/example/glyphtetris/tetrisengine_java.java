@@ -333,15 +333,8 @@ public final class TetrisEngine {
     public int getScore() { return score; }
     public int getLines() { return lines; }
     public int getLevel() { return level; }
-    public int getNextType() { return nextType; }
     public int getCell(int x, int y) { return grid[y][x]; }
     public boolean isClearingRow(int y) { return clearingRows[y]; }
-
-    /** 着弾後の確定猶予ゲージの進行度 (0.0f .. 1.0f)。 */
-    public float getLockProgress() {
-        if (state != State.PLAYING || lockTimerMs <= 0L) return 0f;
-        return Math.min(1f, (float) lockTimerMs / (float) LOCK_DELAY_MS);
-    }
 
     public int[][] activeCells() {
         if (state != State.PLAYING) return null;
