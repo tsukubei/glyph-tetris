@@ -8,11 +8,17 @@ import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.TypedValue;
 import android.view.Choreographer;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -34,9 +40,15 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
     private static final int BTN_DARK = 0xFF2C2C2E;
     private static final int BTN_BLUE = 0xFF1F6FEB;
     private static final int BTN_RED = 0xFFD71921;
+    private static final int BTN_NOLOOK_ON = 0xFF30D158;
 
     private static final long HEARTBEAT_MS = 1000;   // 変化が無くても1秒ごとに再送(消灯対策)
     private static final long MIN_SEND_GAP_MS = 33;  // 最大およそ30fps
+
+    // ノールックモード判定用定数
+    private static final float NO_LOOK_EDGE_RATIO = 0.24f; // 左端: 0..24%, 中央(広め): 24..76%, 右端: 76..100%
+    private static final double TILT_TRIGGER_DEG = 45.0;   // 回転発動の傾き角度(度)
+    private static final double TILT_RESET_DEG = 25.0;     // 連続回転防止のリセット角度(度)
 
     private GlyphBridge bridge;
     private GlyphFrameComposer composer;
@@ -48,10 +60,67 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
     private TextView hud;
     private TextView status;
     private TextView pauseBtn;
+    private TextView restartBtn;
     private TextView startBtn;
+    private LinearLayout controls;
+    private TextView noLookOverlay;
+    private TextView noLookBtn;
 
     private boolean started;             // 「Tap to start」を押したか
     private long gameOverStartMs = -1;    // ゲームオーバー演出の開始時刻
+
+    // ノールックモード状態管理
+    private boolean noLookMode = false;
+    private SensorManager sensorManager;
+    private Sensor accelerometer;
+    private int tiltState = 0; // -1: 左傾き発動済(音量ボタン下), 0: ニュートラル, 1: 右傾き発動済(Essentialボタン下)
+
+    private boolean nlTracking = false;
+    private float nlDownX;
+    private float nlDownY;
+    private float nlLastStepX;
+    private boolean nlSwiped = false;
+    private boolean nlHardDropped = false;
+    private boolean nlCenterSoftDropping = false;
+
+    private final SensorEventListener tiltListener = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent event) {
+            if (!noLookMode || !started || engine == null || engine.isPaused()
+                    || engine.getState() != TetrisEngine.State.PLAYING) {
+                return;
+            }
+            float ax = event.values[0];
+            float ay = event.values[1];
+            float az = event.values[2];
+            double norm = Math.hypot(ay, az);
+            if (norm < 1.0) return;
+
+            // 端末背面を見ているプレイヤー視点:
+            // 左に傾く(音量ボタンが下) -> ax < 0 -> tiltDeg <= -45度 -> 反時計回り
+            // 右に傾く(Essentialボタンが下) -> ax > 0 -> tiltDeg >= +45度 -> 時計回り
+            double tiltDeg = Math.toDegrees(Math.atan2(ax, norm));
+            if (tiltState == 0) {
+                if (tiltDeg <= -TILT_TRIGGER_DEG) {
+                    engine.rotateCcw();
+                    tiltState = -1;
+                    triggerHaptic();
+                } else if (tiltDeg >= TILT_TRIGGER_DEG) {
+                    engine.rotateCw();
+                    tiltState = 1;
+                    triggerHaptic();
+                }
+            } else if (tiltState == -1 && tiltDeg > -TILT_RESET_DEG) {
+                tiltState = 0;
+            } else if (tiltState == 1 && tiltDeg < TILT_RESET_DEG) {
+                tiltState = 0;
+            }
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {
+        }
+    };
 
     private boolean running;
     private long lastFrameNanos;
@@ -79,6 +148,11 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
         engine = new TetrisEngine(n, System.nanoTime());
         engine.setPaused(true); // 開始ボタンを押すまで動かさない
 
+        sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
+        if (sensorManager != null) {
+            accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        }
+
         setContentView(buildUi(n));
         onGlyphStatus(bridge.getStatus());
     }
@@ -94,6 +168,7 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
         super.onResume();
         running = true;
         lastFrameNanos = 0;
+        if (noLookMode) registerTiltSensor();
         Choreographer.getInstance().postFrameCallback(this);
     }
 
@@ -101,6 +176,11 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
     protected void onPause() {
         running = false;
         Choreographer.getInstance().removeFrameCallback(this);
+        unregisterTiltSensor();
+        if (nlCenterSoftDropping) {
+            engine.setSoftDrop(false);
+            nlCenterSoftDropping = false;
+        }
         engine.setPaused(true);
         super.onPause();
     }
@@ -111,11 +191,181 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
         super.onStop();
     }
 
+    /** ノールックモードのON/OFF切り替え。操作ボタンのみ非表示にし、ノールックボタンは残す。 */
+    private void setNoLookMode(boolean enabled) {
+        if (this.noLookMode == enabled) return;
+        this.noLookMode = enabled;
+        this.tiltState = 0;
+        this.nlTracking = false;
+        if (this.nlCenterSoftDropping) {
+            engine.setSoftDrop(false);
+            this.nlCenterSoftDropping = false;
+        }
+
+        if (controls != null) {
+            controls.setVisibility(enabled ? View.INVISIBLE : View.VISIBLE);
+        }
+        if (noLookOverlay != null) {
+            noLookOverlay.setVisibility(enabled ? View.VISIBLE : View.GONE);
+        }
+        if (noLookBtn != null) {
+            noLookBtn.setText(enabled ? "NO-LOOK MODE : ON" : "NO-LOOK MODE");
+            StateListDrawable states = new StateListDrawable();
+            int baseColor = enabled ? BTN_NOLOOK_ON : BTN_DARK;
+            states.addState(new int[]{android.R.attr.state_pressed}, rounded(lighten(baseColor)));
+            states.addState(new int[]{}, rounded(baseColor));
+            noLookBtn.setBackground(states);
+            noLookBtn.setTextColor(enabled ? Color.BLACK : Color.WHITE);
+        }
+
+        if (enabled && running) {
+            registerTiltSensor();
+        } else {
+            unregisterTiltSensor();
+        }
+        triggerHaptic();
+    }
+
+    private void registerTiltSensor() {
+        if (sensorManager != null && accelerometer != null) {
+            sensorManager.unregisterListener(tiltListener);
+            sensorManager.registerListener(tiltListener, accelerometer, SensorManager.SENSOR_DELAY_GAME);
+        }
+    }
+
+    private void unregisterTiltSensor() {
+        if (sensorManager != null) {
+            sensorManager.unregisterListener(tiltListener);
+        }
+    }
+
+    private void triggerHaptic() {
+        if (noLookBtn != null) {
+            noLookBtn.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+        }
+    }
+
+    private static boolean isPointInsideView(View v, float rawX, float rawY) {
+        if (v == null || v.getVisibility() != View.VISIBLE) return false;
+        int[] loc = new int[2];
+        v.getLocationOnScreen(loc);
+        return rawX >= loc[0] && rawX <= loc[0] + v.getWidth()
+                && rawY >= loc[1] && rawY <= loc[1] + v.getHeight();
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (!noLookMode) {
+            return super.dispatchTouchEvent(ev);
+        }
+
+        int action = ev.getActionMasked();
+        float rawX = ev.getRawX();
+        float rawY = ev.getRawY();
+
+        if (action == MotionEvent.ACTION_DOWN) {
+            // ノールックモードボタンや上部コントロールボタン上のタップは通常クリックを通す
+            if (isPointInsideView(noLookBtn, rawX, rawY)
+                    || isPointInsideView(pauseBtn, rawX, rawY)
+                    || isPointInsideView(restartBtn, rawX, rawY)
+                    || isPointInsideView(startBtn, rawX, rawY)) {
+                nlTracking = false;
+                return super.dispatchTouchEvent(ev);
+            }
+
+            nlTracking = true;
+            nlDownX = rawX;
+            nlDownY = rawY;
+            nlLastStepX = rawX;
+            nlSwiped = false;
+            nlHardDropped = false;
+            nlCenterSoftDropping = false;
+
+            float screenW = getResources().getDisplayMetrics().widthPixels;
+            if (rawX >= screenW * NO_LOOK_EDGE_RATIO && rawX <= screenW * (1f - NO_LOOK_EDGE_RATIO)) {
+                // 画面中央の縦ライン範囲(広め)をタップ・長押しでソフト落下開始
+                nlCenterSoftDropping = true;
+                engine.setSoftDrop(true);
+            }
+            return true;
+        }
+
+        if (!nlTracking) {
+            return super.dispatchTouchEvent(ev);
+        }
+
+        float swipeThreshold = dp(26);
+        float swipeStepPx = dp(34);
+        float hardDropThreshold = dp(48);
+
+        if (action == MotionEvent.ACTION_MOVE) {
+            float totalDx = rawX - nlDownX;
+            float totalDy = rawY - nlDownY;
+
+            if (!nlSwiped && Math.hypot(totalDx, totalDy) >= swipeThreshold) {
+                nlSwiped = true;
+                if (nlCenterSoftDropping) {
+                    engine.setSoftDrop(false);
+                    nlCenterSoftDropping = false;
+                }
+            }
+
+            if (nlSwiped) {
+                // 画面を上スワイプでハードドロップ
+                if (!nlHardDropped && totalDy <= -hardDropThreshold && Math.abs(totalDy) > Math.abs(totalDx) * 1.25f) {
+                    engine.hardDrop();
+                    nlHardDropped = true;
+                    triggerHaptic();
+                } else if (!nlHardDropped) {
+                    // 背面視点を考慮: 左スワイプで「右」移動、右スワイプで「左」移動
+                    float stepDx = rawX - nlLastStepX;
+                    while (stepDx <= -swipeStepPx) {
+                        engine.moveRight();
+                        nlLastStepX -= swipeStepPx;
+                        triggerHaptic();
+                        stepDx = rawX - nlLastStepX;
+                    }
+                    while (stepDx >= swipeStepPx) {
+                        engine.moveLeft();
+                        nlLastStepX += swipeStepPx;
+                        triggerHaptic();
+                        stepDx = rawX - nlLastStepX;
+                    }
+                }
+            }
+            return true;
+        }
+
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            if (nlCenterSoftDropping) {
+                engine.setSoftDrop(false);
+                nlCenterSoftDropping = false;
+            }
+            if (!nlSwiped && action == MotionEvent.ACTION_UP) {
+                float screenW = getResources().getDisplayMetrics().widthPixels;
+                if (nlDownX < screenW * NO_LOOK_EDGE_RATIO) {
+                    // 画面左端をタップ -> 左反時計回り
+                    engine.rotateCcw();
+                    triggerHaptic();
+                } else if (nlDownX > screenW * (1f - NO_LOOK_EDGE_RATIO)) {
+                    // 画面右端をタップ -> 右時計回り
+                    engine.rotateCw();
+                    triggerHaptic();
+                }
+            }
+            nlTracking = false;
+            return true;
+        }
+
+        return true;
+    }
+
     /** 新しいゲームを始める(Tap to start / RESTART 共通)。 */
     private void startGame() {
         engine.reset();
         started = true;
         gameOverStartMs = -1;
+        tiltState = 0;
         startBtn.setVisibility(View.GONE);
         lastFrame = null;
         lastSent = null;
@@ -139,6 +389,10 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
         long now = SystemClock.uptimeMillis();
         int[] f;
         if (started && engine.getState() == TetrisEngine.State.GAME_OVER) {
+            // ゲームオーバーになったらノールックモードを自動終了する
+            if (noLookMode) {
+                setNoLookMode(false);
+            }
             // ゲームオーバー: 点滅×3 → 全点灯 → 下へフェードアウト → 消灯。終わったら開始ボタンを再表示
             if (gameOverStartMs < 0) gameOverStartMs = now;
             long t = now - gameOverStartMs;
@@ -328,7 +582,7 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
                 if (started) engine.togglePause();
             }
         });
-        TextView restartBtn = button("RESTART", BTN_DARK, 13);
+        restartBtn = button("RESTART", BTN_DARK, 13);
         restartBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -342,7 +596,9 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
         root.addView(bar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 下: 操作ボタン(左手: 移動と落下 / 右手: 回転とハードドロップ)
+        // 下: 操作ボタン領域(ノールックモード時は操作ボタンのみ非表示)
+        FrameLayout controlContainer = new FrameLayout(this);
+
         TextView left = button("←", BTN_DARK, 26);
         TextView right = button("→", BTN_DARK, 26);
         TextView soft = button("↓  SOFT", BTN_DARK, 18);
@@ -392,13 +648,39 @@ public final class MainActivity extends Activity implements Choreographer.FrameC
             }
         }, null, 0, 0));
 
-        LinearLayout controls = new LinearLayout(this);
+        controls = new LinearLayout(this);
         controls.setOrientation(LinearLayout.HORIZONTAL);
         controls.addView(half(left, right, soft), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
         controls.addView(half(ccw, cw, hard), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        controlContainer.addView(controls, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        noLookOverlay = new TextView(this);
+        noLookOverlay.setText("NO-LOOK TOUCH PAD\n中央長押し: ソフト落下 / 上スワイプ: ドロップ\n左スワイプ: 右移動 / 右スワイプ: 左移動\n左右端タップ or 45°傾き: 回転");
+        noLookOverlay.setTextColor(0x66FFFFFF);
+        noLookOverlay.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        noLookOverlay.setGravity(Gravity.CENTER);
+        noLookOverlay.setBackground(rounded(0xFF141418));
+        noLookOverlay.setVisibility(View.GONE);
+        controlContainer.addView(noLookOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 4f);
         cp.topMargin = dp(8);
-        root.addView(controls, cp);
+        root.addView(controlContainer, cp);
+
+        // 最下部: ノールックモード切替ボタン（ノールックモード中も残る）
+        noLookBtn = button("NO-LOOK MODE", BTN_DARK, 14);
+        noLookBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                setNoLookMode(!noLookMode);
+            }
+        });
+        LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+        nlp.topMargin = dp(8);
+        root.addView(noLookBtn, nlp);
 
         return root;
     }
